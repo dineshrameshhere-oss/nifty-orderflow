@@ -51,7 +51,7 @@ No orders are sent from `--mode paper`. `--mode live` always exits disabled, inc
 
 ## Configuration
 
-`.env` is optional for backtest/replay. For paper mode set `INDSTOCKS_ACCESS_TOKEN` yourself; do not commit `.env` or share the token. The client sends the raw token in the `Authorization` header and never prints it.
+`.env` is optional for backtest/replay. On Termux or another Bash shell, run `bash act.sh` and paste your token at the hidden prompt. It creates `.env` from `.env.example` if needed, replaces the token line while preserving other settings, and restricts the file to the current user. The script never prints the token. Do not commit or share `.env`; it is ignored by Git. The client sends the raw token in the `Authorization` header and never prints it.
 
 | Variable | Default | Meaning |
 |---|---:|---|
