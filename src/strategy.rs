@@ -103,6 +103,7 @@ mod tests {
             delta: 1.0,
             delta_ratio: 0.3,
             absorption: false,
+            absorption_available: true,
             stacked_imbalance: false,
             reasons: vec![],
         };
@@ -129,6 +130,7 @@ mod tests {
             delta: 1.0,
             delta_ratio: 0.3,
             absorption: false,
+            absorption_available: true,
             stacked_imbalance: false,
             reasons: vec![],
         };

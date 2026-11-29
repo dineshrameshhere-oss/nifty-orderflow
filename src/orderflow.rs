@@ -14,6 +14,7 @@ pub struct Evaluation {
     pub delta: f64,
     pub delta_ratio: f64,
     pub absorption: bool,
+    pub absorption_available: bool,
     pub stacked_imbalance: bool,
     pub reasons: Vec<&'static str>,
 }
@@ -97,6 +98,7 @@ pub fn evaluate(bars: &[Bar], index: usize) -> Evaluation {
         0.0
     };
     let recent = &bars[index.saturating_sub(20)..index];
+    let absorption_available = bar.buy_volume.zip(bar.sell_volume).is_some();
     let is_absorption = absorption(bar, recent);
     let delta_side = if ratio >= 0.20 {
         Side::Bullish
@@ -148,6 +150,7 @@ pub fn evaluate(bars: &[Bar], index: usize) -> Evaluation {
         delta: d,
         delta_ratio: ratio,
         absorption: is_absorption,
+        absorption_available,
         stacked_imbalance: bar.stacked_imbalance_levels.unwrap_or(0) >= 3,
         reasons,
     }
@@ -266,5 +269,14 @@ mod tests {
         blocked[1].volume = 150.0;
         assert!(evaluate(&blocked, 1).absorption);
         assert_eq!(evaluate(&blocked, 1).side, Side::Neutral);
+    }
+
+    #[test]
+    fn evaluation_reports_absorption_as_unavailable_without_aggressor_volumes() {
+        let mut quote_bar = bar(101.0, None, None, None, Some(99.0));
+        quote_bar.volume = 1_000.0;
+        let result = evaluate(&[quote_bar.clone(), quote_bar], 1);
+        assert!(!result.absorption_available);
+        assert!(!result.absorption);
     }
 }

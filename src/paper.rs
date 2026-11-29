@@ -22,14 +22,13 @@ pub fn replay(bars: &[Bar], config: &Config) -> BacktestResult {
     backtest::run(bars, config)
 }
 
-const OPTION_FLOOR: f64 = 80.0;
-const OPTION_CEILING: f64 = 100.0;
 const INITIAL_STOP: f64 = 0.15;
 const TAKE_PROFIT: f64 = 0.35;
 const TRAIL_ACTIVATION: f64 = 0.08;
 const TRAIL_DISTANCE: f64 = 0.08;
 const MAX_TRADES_PER_DAY: usize = 3;
 const COOLDOWN_SECONDS: i64 = 10 * 60;
+const STATUS_INTERVAL_SECONDS: i64 = 15;
 
 struct LiveObservation {
     timestamp: i64,
@@ -276,20 +275,36 @@ pub fn run_live(client: &IndmoneyClient, config: &Config, ledger_path: &Path) ->
             ist_date(timestamp).format("%Y-%m-%d").to_string() == expiry,
         ) {
             if let Some(position) = ledger.open.clone() {
-                if let Ok(chain) = client.option_chain(&expiry, 20) {
-                    if let Some(leg) =
+                let chain_bid = client
+                    .option_chain(&expiry, 20)
+                    .ok()
+                    .and_then(|chain| {
                         chain_leg_by_id(&chain, &position.security_id, &instruments, &expiry)
-                    {
-                        exit_position(
-                            client,
-                            ledger_path,
-                            &mut ledger,
-                            &position,
-                            leg.bid,
-                            "session_close",
-                            timestamp,
-                        )?;
-                    }
+                    })
+                    .map(|leg| leg.bid);
+                let bid = chain_bid.or_else(|| {
+                    client
+                        .market_depth(&format!("NFO_{}", position.security_id))
+                        .ok()
+                        .and_then(|value| best_bid_from_depth(&value, &position.security_id))
+                });
+                if let Some(bid) = bid {
+                    exit_position(
+                        client,
+                        ledger_path,
+                        &mut ledger,
+                        &position,
+                        bid,
+                        "session_close",
+                        timestamp,
+                    )?;
+                } else {
+                    log_feed_error(
+                        ledger_path,
+                        &mut ledger,
+                        "session close could not fetch a valid bid for the open paper position; ledger remains open for manual review".into(),
+                        timestamp,
+                    )?;
                 }
             }
             println!("Paper session stopped outside configured NIFTY session.");
@@ -381,6 +396,15 @@ pub fn run_live(client: &IndmoneyClient, config: &Config, ledger_path: &Path) ->
             Ok(value) => value,
             Err(error) => {
                 log_feed_error(ledger_path, &mut ledger, error.to_string(), timestamp)?;
+                if let Some(position) = ledger.open.clone() {
+                    refresh_open_position_from_depth(
+                        client,
+                        ledger_path,
+                        &mut ledger,
+                        &position,
+                        timestamp,
+                    )?;
+                }
                 thread::sleep(Duration::from_secs(1));
                 continue;
             }
@@ -390,38 +414,23 @@ pub fn run_live(client: &IndmoneyClient, config: &Config, ledger_path: &Path) ->
         if let Some(position) = ledger.open.clone() {
             if let Some(leg) = chain_leg_by_id(&chain, &position.security_id, &instruments, &expiry)
             {
-                let bid = leg.bid;
-                let high_water = position.high_water.max(bid);
-                if high_water > position.high_water {
-                    ledger.append(
-                        ledger_path,
-                        LedgerEvent::HighWater {
-                            timestamp,
-                            security_id: position.security_id.clone(),
-                            price: high_water,
-                        },
-                    )?;
-                }
-                let (stop, trail_active) = active_stop(&position, high_water);
-                let exit_reason = exit_reason(&position, bid, stop, trail_active);
-                if let Some(reason) = exit_reason {
-                    exit_position(
-                        client,
-                        ledger_path,
-                        &mut ledger,
-                        &position,
-                        bid,
-                        reason,
-                        timestamp,
-                    )?;
-                } else {
-                    print!("\r{} {} bid ₹{:.2} high ₹{:.2} stop ₹{:.2} target ₹{:.2} paper uPnL ₹{:.2}   ",
-                        ist_datetime(timestamp), position.trading_symbol, bid, high_water, stop, position.target_price,
-                        (bid - position.entry_ask) * f64::from(position.lot_size) - position.entry_fee);
-                    let _ = std::io::stdout().flush();
-                }
+                refresh_open_position_from_bid(
+                    client,
+                    ledger_path,
+                    &mut ledger,
+                    &position,
+                    leg.bid,
+                    timestamp,
+                )?;
             } else {
-                log_feed_error(ledger_path, &mut ledger, "open option absent from current option chain; holding ledger position and pausing exits".into(), timestamp)?;
+                log_feed_error(ledger_path, &mut ledger, "open option absent from current option chain; using direct market-depth quote for exit checks".into(), timestamp)?;
+                refresh_open_position_from_depth(
+                    client,
+                    ledger_path,
+                    &mut ledger,
+                    &position,
+                    timestamp,
+                )?;
             }
         } else if bars.len() >= 2 {
             let evaluation = orderflow::evaluate(&bars, bars.len() - 1);
@@ -441,9 +450,14 @@ pub fn run_live(client: &IndmoneyClient, config: &Config, ledger_path: &Path) ->
                     config.risk.daily_loss_limit,
                 )
             {
-                if let Some(leg) =
-                    choose_eligible_leg(&chain, &instruments, &expiry, underlying, evaluation.side)
-                {
+                if let Some(leg) = choose_eligible_leg(
+                    &chain,
+                    &instruments,
+                    &expiry,
+                    underlying,
+                    evaluation.side,
+                    config,
+                ) {
                     let quantity = leg.lot_size;
                     let estimated_cost = leg.ask * f64::from(quantity);
                     if estimated_cost <= option_buy_funds {
@@ -488,9 +502,10 @@ pub fn run_live(client: &IndmoneyClient, config: &Config, ledger_path: &Path) ->
                                     position: position.clone(),
                                 },
                             )?;
-                            println!("\nPAPER ENTRY {} {} x{} ask ₹{:.2} SL ₹{:.2} target ₹{:.2}; signal {:?} score {}/4; features: price-delta proxy, depth imbalance proxy, session POC proxy, OI when supplied.",
+                            println!("\nPAPER ENTRY {} {} x{} ask ₹{:.2} SL ₹{:.2} target ₹{:.2}; signal {:?} score {}/4; absorption {}; features: price-delta proxy, depth imbalance proxy, session POC proxy, OI when supplied.",
                             position.trading_symbol, position.side, quantity, position.entry_ask,
-                            position.stop_price, position.target_price, evaluation.side, evaluation.score);
+                            position.stop_price, position.target_price, evaluation.side, evaluation.score,
+                            if evaluation.absorption_available { "checked" } else { "unavailable (no aggressor-side volume in live quote feed)" });
                         } else {
                             if entry_fee.is_some() {
                                 println!("Eligible option exceeds available option-buy funds after estimated charges; entry skipped.");
@@ -512,9 +527,12 @@ pub fn run_live(client: &IndmoneyClient, config: &Config, ledger_path: &Path) ->
                     Side::Neutral => "no signal",
                 }
             };
-            if timestamp != last_report {
-                println!("{} NIFTY FUT {:.2}; {} ({} entries today); paper funds ₹{:.2}; cumulative paper P&L ₹{:.2}",
-                    ist_datetime(timestamp), price, state, entries, option_buy_funds, ledger.realized_pnl());
+            if last_report == 0 || timestamp.saturating_sub(last_report) >= STATUS_INTERVAL_SECONDS
+            {
+                println!("{} NIFTY FUT {:.2}; {} ({} entries today); absorption {}; paper funds ₹{:.2}; cumulative paper P&L ₹{:.2}",
+                    ist_datetime(timestamp), price, state, entries,
+                    if evaluation.absorption_available { "checked" } else { "unavailable (aggressor volumes missing)" },
+                    option_buy_funds, ledger.realized_pnl());
                 last_report = timestamp;
             }
         }
@@ -730,6 +748,7 @@ fn choose_eligible_leg(
     expiry: &str,
     underlying: f64,
     side: Side,
+    config: &Config,
 ) -> Option<OptionLeg> {
     let needed = match side {
         Side::Bullish => "CE",
@@ -740,15 +759,106 @@ fn choose_eligible_leg(
         .into_iter()
         .filter(|leg| {
             leg.side == needed
-                && (OPTION_FLOOR..=OPTION_CEILING).contains(&leg.ask)
+                && (config.min_option_premium..=config.max_option_premium).contains(&leg.ask)
                 && leg.lot_size > 0
                 && leg.bid > 0.0
+                && spread_bps(leg.bid, leg.ask)
+                    .is_some_and(|spread| spread <= config.max_option_spread_bps)
         })
         .min_by(|a, b| {
             (a.strike - underlying)
                 .abs()
                 .total_cmp(&(b.strike - underlying).abs())
         })
+}
+
+fn spread_bps(bid: f64, ask: f64) -> Option<f64> {
+    let mid = (bid + ask) / 2.0;
+    (bid.is_finite() && ask.is_finite() && bid > 0.0 && ask >= bid && mid > 0.0)
+        .then_some((ask - bid) / mid * 10_000.0)
+}
+
+fn best_bid_from_depth(value: &Value, security_id: &str) -> Option<f64> {
+    let code = format!("NFO_{security_id}");
+    value
+        .pointer(&format!("/data/{code}/market_depth/depth/0/buy"))
+        .and_then(|buy| required_number(buy, "price"))
+}
+
+fn refresh_open_position_from_depth(
+    client: &IndmoneyClient,
+    ledger_path: &Path,
+    ledger: &mut LedgerState,
+    position: &PaperPosition,
+    timestamp: i64,
+) -> Result<()> {
+    let code = format!("NFO_{}", position.security_id);
+    match client
+        .market_depth(&code)
+        .ok()
+        .and_then(|value| best_bid_from_depth(&value, &position.security_id))
+    {
+        Some(bid) => refresh_open_position_from_bid(
+            client,
+            ledger_path,
+            ledger,
+            position,
+            bid,
+            timestamp,
+        ),
+        None => log_feed_error(
+            ledger_path,
+            ledger,
+            "direct market-depth fallback has no valid best bid; holding paper position without an exit mark".into(),
+            timestamp,
+        ),
+    }
+}
+
+fn refresh_open_position_from_bid(
+    client: &IndmoneyClient,
+    ledger_path: &Path,
+    ledger: &mut LedgerState,
+    position: &PaperPosition,
+    bid: f64,
+    timestamp: i64,
+) -> Result<()> {
+    let high_water = position.high_water.max(bid);
+    if high_water > position.high_water {
+        ledger.append(
+            ledger_path,
+            LedgerEvent::HighWater {
+                timestamp,
+                security_id: position.security_id.clone(),
+                price: high_water,
+            },
+        )?;
+    }
+    let (stop, trail_active) = active_stop(position, high_water);
+    if let Some(reason) = exit_reason(position, bid, stop, trail_active) {
+        exit_position(
+            client,
+            ledger_path,
+            ledger,
+            position,
+            bid,
+            reason,
+            timestamp,
+        )
+    } else {
+        print!(
+            "\r{} {} bid ₹{:.2} high ₹{:.2} stop ₹{:.2} target ₹{:.2} paper uPnL ₹{:.2}   ",
+            ist_datetime(timestamp),
+            position.trading_symbol,
+            bid,
+            high_water,
+            stop,
+            position.target_price,
+            (bid - position.entry_ask) * f64::from(position.lot_size) - position.entry_fee
+        );
+        let _ = std::io::stdout().flush();
+        Ok(())
+    }
 }
 
 fn chain_leg_by_id(
@@ -911,19 +1021,75 @@ mod tests {
         ];
         let chain = serde_json::json!({"data":{"strikes":{
             "26050":{"ce":{"security_id":"1","trading_symbol":"NIFTY-26050-CE","last_price":79.0,"top_bid_price":78.0,"top_ask_price":80.0}},
-            "26100":{"ce":{"security_id":"2","trading_symbol":"NIFTY-26100-CE","last_price":90.0,"top_bid_price":89.0,"top_ask_price":100.0}},
+            "26100":{"ce":{"security_id":"2","trading_symbol":"NIFTY-26100-CE","last_price":90.0,"top_bid_price":98.0,"top_ask_price":100.0}},
             "26150":{"ce":{"security_id":"3","trading_symbol":"NIFTY-26150-CE","last_price":100.0,"top_bid_price":100.0,"top_ask_price":101.0}}
         }}});
-        let chosen =
-            choose_eligible_leg(&chain, &instruments, "2026-12-01", 26100.0, Side::Bullish)
-                .unwrap();
+        let chosen = choose_eligible_leg(
+            &chain,
+            &instruments,
+            "2026-12-01",
+            26100.0,
+            Side::Bullish,
+            &Config::default(),
+        )
+        .unwrap();
         assert_eq!(chosen.security_id, "2");
         assert_eq!(chosen.ask, 100.0);
         assert_eq!(chosen.lot_size, 65);
-        assert!(
-            choose_eligible_leg(&chain, &instruments, "2026-12-01", 26100.0, Side::Bearish)
-                .is_none()
-        );
+        assert!(choose_eligible_leg(
+            &chain,
+            &instruments,
+            "2026-12-01",
+            26100.0,
+            Side::Bearish,
+            &Config::default(),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn live_option_selection_rejects_spreads_above_configured_limit() {
+        let instruments = vec![
+            option_record("wide", "26100", "CE", "65"),
+            option_record("tight", "26150", "CE", "65"),
+        ];
+        let chain = serde_json::json!({"data":{"strikes":{
+            "26100":{"ce":{"security_id":"wide","top_bid_price":89.0,"top_ask_price":100.0}},
+            "26150":{"ce":{"security_id":"tight","top_bid_price":98.0,"top_ask_price":100.0}}
+        }}});
+        let chosen = choose_eligible_leg(
+            &chain,
+            &instruments,
+            "2026-12-01",
+            26100.0,
+            Side::Bullish,
+            &Config::default(),
+        )
+        .unwrap();
+        assert_eq!(chosen.security_id, "tight");
+        let tight_config = Config {
+            max_option_spread_bps: 200.0,
+            ..Config::default()
+        };
+        assert!(choose_eligible_leg(
+            &chain,
+            &instruments,
+            "2026-12-01",
+            26100.0,
+            Side::Bullish,
+            &tight_config,
+        )
+        .is_none());
+        assert_eq!(spread_bps(78.0, 82.0), Some(500.0));
+    }
+
+    #[test]
+    fn direct_depth_quote_reads_documented_best_bid_and_rejects_missing_bid() {
+        let value = serde_json::json!({"data":{"NFO_123":{"market_depth":{"depth":[
+            {"buy":{"quantity":"10","price":"89.5"},"sell":{"quantity":"8","price":"90.0"}}
+        ]}}}});
+        assert_eq!(best_bid_from_depth(&value, "123"), Some(89.5));
+        assert_eq!(best_bid_from_depth(&serde_json::json!({}), "123"), None);
     }
 
     #[test]

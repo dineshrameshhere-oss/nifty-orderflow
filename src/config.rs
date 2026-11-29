@@ -50,10 +50,12 @@ impl Config {
         cfg.expiry_close_ist = env::var("EXPIRY_CLOSE_IST").unwrap_or(cfg.expiry_close_ist);
         if !cfg.min_option_premium.is_finite()
             || !cfg.max_option_premium.is_finite()
+            || !cfg.max_option_spread_bps.is_finite()
             || cfg.min_option_premium <= 0.0
             || cfg.max_option_premium < cfg.min_option_premium
+            || cfg.max_option_spread_bps < 0.0
         {
-            anyhow::bail!("option premium bounds must be finite, positive, and ordered")
+            anyhow::bail!("option premium bounds and spread limit must be finite and valid")
         }
         Ok(cfg)
     }

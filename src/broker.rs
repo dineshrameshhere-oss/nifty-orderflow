@@ -103,6 +103,13 @@ impl IndmoneyClient {
         )
     }
 
+    pub fn market_depth(&self, scrip_codes: &str) -> Result<Value> {
+        self.get(
+            "/market/quotes/mkt",
+            &[("scrip-codes", scrip_codes.to_string())],
+        )
+    }
+
     pub fn expired_candles(
         &self,
         interval: &str,
