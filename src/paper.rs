@@ -250,12 +250,13 @@ pub fn run_live(client: &IndmoneyClient, config: &Config, ledger_path: &Path) ->
             option_buy_funds,
         },
     )?;
-    let instruments = data::instrument_master(&client.instrument_master("fno")?)?;
     let today = ist_date(now);
-    let future = data::front_nifty_future(&instruments, today)?;
-    let future_expiry = normalize_expiry(&future.expiry_date)?;
+    let future_response = client.nifty_future_contracts()?;
+    let future = data::front_nifty_future(&future_response, today)?;
+    let instruments = data::instrument_master(&client.instrument_master("fno")?)?;
+    let future_expiry = normalize_expiry(&future.expiry)?;
     let expiry = normalize_expiry(&data::front_nifty_option_expiry(&instruments, today)?)?;
-    let lot_size = positive_u32(&future.lot_units).context("NIFTY future has invalid lot size")?;
+    let lot_size = future.lot_size;
     let future_code = format!("NFO_{}", future.security_id);
     println!("Paper session ready: broker option-buy funds ₹{option_buy_funds:.2}; future {} (expiry {}); option expiry {}; futures lot {}. No orders will be sent.", future.trading_symbol, future_expiry, expiry, lot_size);
 

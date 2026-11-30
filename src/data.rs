@@ -75,6 +75,14 @@ pub struct InstrumentRecord {
     pub symbol_name: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FuturesContract {
+    pub security_id: String,
+    pub trading_symbol: String,
+    pub expiry: String,
+    pub lot_size: u32,
+}
+
 pub fn instrument_master(csv_text: &str) -> Result<Vec<InstrumentRecord>> {
     let mut reader = csv::Reader::from_reader(csv_text.as_bytes());
     reader
@@ -83,45 +91,35 @@ pub fn instrument_master(csv_text: &str) -> Result<Vec<InstrumentRecord>> {
         .context("parse INDstocks F&O instrument master CSV")
 }
 
-pub fn front_nifty_future(
-    instruments: &[InstrumentRecord],
-    today: NaiveDate,
-) -> Result<InstrumentRecord> {
-    instruments
+pub fn front_nifty_future(response: &Value, today: NaiveDate) -> Result<FuturesContract> {
+    response
+        .pointer("/data/instruments")
+        .and_then(Value::as_array)
+        .context("INDstocks futures search response has no data.instruments array")?
         .iter()
-        .filter(|row| {
-            let trading_symbol = row.trading_symbol.trim().to_ascii_uppercase();
-            let symbol_name = row.symbol_name.trim().to_ascii_uppercase();
-            let instrument_name = row.instrument_name.trim().to_ascii_uppercase();
-            (symbol_name == "NIFTY" || trading_symbol.starts_with("NIFTY"))
-                && (instrument_name.contains("FUT") || trading_symbol.ends_with("FUT"))
-                && !matches!(
-                    row.option_type.trim().to_ascii_uppercase().as_str(),
-                    "CE" | "PE"
-                )
-        })
         .filter_map(|row| {
-            let expiry = parse_instrument_expiry(&row.expiry_date)?;
-            (expiry >= today).then_some((expiry, row.clone()))
+            let security_id = row.get("security_id")?.as_str()?.to_string();
+            let trading_symbol = row.get("trading_symbol")?.as_str()?.to_string();
+            let expiry = row.get("expiry")?.as_str()?.to_string();
+            let expiry_date = NaiveDate::parse_from_str(&expiry, "%Y-%m-%d").ok()?;
+            let lot_size = row
+                .get("lot_size")?
+                .as_u64()
+                .or_else(|| row.get("lot_size")?.as_str()?.parse().ok())?;
+            let lot_size = u32::try_from(lot_size).ok().filter(|size| *size > 0)?;
+            (expiry_date >= today).then_some((
+                expiry_date,
+                FuturesContract {
+                    security_id,
+                    trading_symbol,
+                    expiry,
+                    lot_size,
+                },
+            ))
         })
         .min_by_key(|(expiry, _)| *expiry)
-        .map(|(_, row)| row)
-        .context("no unexpired NIFTY futures contract in INDstocks instrument master")
-}
-
-fn parse_instrument_expiry(value: &str) -> Option<NaiveDate> {
-    ["%Y-%m-%d", "%d-%b-%Y", "%d-%m-%Y", "%d/%m/%Y"]
-        .iter()
-        .find_map(|format| NaiveDate::parse_from_str(value.trim(), format).ok())
-        .or_else(|| {
-            ["%Y-%m-%d %H:%M:%S", "%d-%b-%Y %H:%M:%S"]
-                .iter()
-                .find_map(|format| {
-                    chrono::NaiveDateTime::parse_from_str(value.trim(), format)
-                        .ok()
-                        .map(|datetime| datetime.date())
-                })
-        })
+        .map(|(_, contract)| contract)
+        .context("INDstocks futures search returned no valid unexpired NIFTY FUTIDX contract")
 }
 
 pub fn front_nifty_option_expiry(
@@ -394,13 +392,33 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn selects_nearest_unexpired_nifty_future_and_uses_master_lot_size() {
-        let csv_text = "SECURITY_ID,INSTRUMENT_NAME,TRADING_SYMBOL,LOT_UNITS,EXPIRY_DATE,STRIKE_PRICE,OPTION_TYPE,SYMBOL_NAME\n1,FUTIDX,NIFTY-OLD-FUT,65,2026-11-26,0,,NIFTY\n2,FUTIDX,NIFTY-NEAR-FUT,65,03-Dec-2026 00:00:00,0,XX,NIFTY 50\n3,FUTIDX,NIFTY-FAR-FUT,65,2026-12-31,0,,NIFTY\n4,OPTIDX,NIFTY-CE,65,2026-12-03,26100,CE,NIFTY\n";
-        let records = instrument_master(csv_text).unwrap();
+    fn selects_front_nifty_future_from_documented_contract_search_response() {
+        let response = serde_json::json!({"data":{"count":3,"instruments":[
+            {"security_id":"1","trading_symbol":"NIFTY26NOV26FUT","expiry":"2026-11-26","lot_size":65,"option_type":null},
+            {"security_id":"2","trading_symbol":"NIFTY26DEC03FUT","expiry":"2026-12-03","lot_size":65,"option_type":null},
+            {"security_id":"3","trading_symbol":"NIFTY26DEC31FUT","expiry":"2026-12-31","lot_size":65,"option_type":null}
+        ]}});
         let future =
-            front_nifty_future(&records, NaiveDate::from_ymd_opt(2026, 11, 30).unwrap()).unwrap();
+            front_nifty_future(&response, NaiveDate::from_ymd_opt(2026, 11, 30).unwrap()).unwrap();
         assert_eq!(future.security_id, "2");
-        assert_eq!(future.lot_units, "65");
+        assert_eq!(future.lot_size, 65);
+        assert_eq!(future.expiry, "2026-12-03");
+    }
+
+    #[test]
+    fn rejects_missing_futures_search_rows_and_invalid_lot_sizes() {
+        let response = serde_json::json!({"data":{"instruments":[
+            {"security_id":"1","trading_symbol":"NIFTY26NOV26FUT","expiry":"2026-11-26","lot_size":65},
+            {"security_id":"2","trading_symbol":"NIFTY26DEC03FUT","expiry":"2026-12-03","lot_size":0}
+        ]}});
+        assert!(
+            front_nifty_future(&response, NaiveDate::from_ymd_opt(2026, 11, 30).unwrap()).is_err()
+        );
+        assert!(front_nifty_future(
+            &serde_json::json!({}),
+            NaiveDate::from_ymd_opt(2026, 11, 30).unwrap()
+        )
+        .is_err());
     }
 
     #[test]

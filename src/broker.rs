@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use reqwest::blocking::Client;
 use serde_json::Value;
-use std::{env, time::Duration};
+use std::{env, thread, time::Duration};
 
 pub trait Broker {
     fn historical_candles(
@@ -94,6 +94,45 @@ impl IndmoneyClient {
 
     pub fn instrument_master(&self, source: &str) -> Result<String> {
         self.get_text("/market/instruments", &[("source", source.into())])
+    }
+
+    pub fn nifty_future_contracts(&self) -> Result<Value> {
+        const PAGE_SIZE: u32 = 100;
+        let mut instruments = Vec::new();
+        let mut page = 1_u32;
+        loop {
+            let response = self.get(
+                "/market/instruments/search",
+                &[
+                    ("underlying", "NIFTY".into()),
+                    ("segment", "DERIVATIVE".into()),
+                    ("instrument_type", "FUTIDX".into()),
+                    ("page", page.to_string()),
+                    ("page_size", PAGE_SIZE.to_string()),
+                ],
+            )?;
+            let data = response
+                .get("data")
+                .context("INDstocks futures search response has no data object")?;
+            let rows = data
+                .get("instruments")
+                .and_then(Value::as_array)
+                .context("INDstocks futures search response has no instruments array")?;
+            let count = data
+                .get("count")
+                .and_then(Value::as_u64)
+                .context("INDstocks futures search response has no valid count")?;
+            instruments.extend(rows.iter().cloned());
+            if instruments.len() as u64 >= count || rows.is_empty() {
+                break;
+            }
+            if page >= 100 {
+                bail!("INDstocks futures search exceeded the 100-page safety limit")
+            }
+            page += 1;
+            thread::sleep(Duration::from_millis(250));
+        }
+        Ok(serde_json::json!({"data":{"instruments":instruments}}))
     }
 
     pub fn full_quotes(&self, scrip_codes: &str) -> Result<Value> {
