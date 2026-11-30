@@ -72,28 +72,8 @@ impl IndmoneyClient {
         Ok(body)
     }
 
-    fn get_text(&self, path: &str, params: &[(&str, String)]) -> Result<String> {
-        let response = self
-            .http
-            .get(format!("{}{path}", self.base_url))
-            .header("Authorization", &self.token)
-            .query(params)
-            .send()
-            .with_context(|| format!("send INDstocks request to {path}"))?;
-        let status = response.status();
-        response
-            .error_for_status()
-            .with_context(|| format!("INDstocks {path} returned HTTP {status}"))?
-            .text()
-            .with_context(|| format!("read INDstocks response from {path}"))
-    }
-
     pub fn funds(&self) -> Result<Value> {
         self.get("/funds", &[])
-    }
-
-    pub fn instrument_master(&self, source: &str) -> Result<String> {
-        self.get_text("/market/instruments", &[("source", source.into())])
     }
 
     pub fn nifty_future_contracts(&self) -> Result<Value> {
@@ -133,6 +113,46 @@ impl IndmoneyClient {
             thread::sleep(Duration::from_millis(250));
         }
         Ok(serde_json::json!({"data":{"instruments":instruments}}))
+    }
+
+    pub fn nifty_option_expiries(&self) -> Result<Value> {
+        self.get(
+            "/market/instruments/expiries",
+            &[
+                ("underlying", "NIFTY".into()),
+                ("segment", "DERIVATIVE".into()),
+            ],
+        )
+    }
+
+    pub fn nifty_option_contract(
+        &self,
+        expiry: &str,
+        strike: f64,
+        option_type: &str,
+    ) -> Result<Value> {
+        if !strike.is_finite()
+            || strike <= 0.0
+            || !matches!(option_type, "CE" | "PE")
+            || chrono::NaiveDate::parse_from_str(expiry, "%Y-%m-%d").is_err()
+        {
+            bail!("invalid NIFTY option contract search parameters")
+        }
+        let strike = strike.to_string();
+        self.get(
+            "/market/instruments/search",
+            &[
+                ("underlying", "NIFTY".into()),
+                ("segment", "DERIVATIVE".into()),
+                ("instrument_type", "OPTIDX".into()),
+                ("expiry", expiry.into()),
+                ("strike_from", strike.clone()),
+                ("strike_to", strike),
+                ("option_type", option_type.into()),
+                ("page", "1".into()),
+                ("page_size", "100".into()),
+            ],
+        )
     }
 
     pub fn full_quotes(&self, scrip_codes: &str) -> Result<Value> {

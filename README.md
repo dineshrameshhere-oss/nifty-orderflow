@@ -35,13 +35,13 @@ The CLI reports trades, win rate/precision, profit factor, peak-to-trough drawdo
 
 ## Paper mode
 
-Paper mode is the live-data process, not CSV replay. It requires a valid INDstocks API token, account access to funds, the F&O instrument master, NIFTY futures quote and option-chain endpoints. Start it during market hours:
+Paper mode is the live-data process, not CSV replay. It requires a valid INDstocks API token and account access to funds, derivative contract search/expiry, NIFTY futures quote, option-chain and margin-charge endpoints. It does not download or parse the instrument-master CSV. Start it during market hours:
 
 ```sh
 cargo run -- --mode paper --ledger paper-trades.jsonl
 ```
 
-The process fetches funds and the F&O instrument master on startup; then it polls one NIFTY futures full quote and the option chain approximately once per second. It uses the nearest unexpired NIFTY future and its master lot size. A bullish signal chooses a CE; bearish chooses a PE. It selects the nearest-to-spot strike whose **ask** is ₹80–₹100 inclusive, and uses that option contract's current lot size for one lot. Entry is simulated at ask, exit at bid.
+The process fetches funds, the nearest unexpired NIFTY FUTIDX contract and upcoming NIFTY option expiries through the documented derivative-contract APIs. It then polls one NIFTY futures full quote and the option chain approximately once per second. A bullish signal chooses a CE; bearish chooses a PE. It selects the nearest-to-spot strike whose **ask** is ₹80–₹100 inclusive, then resolves that selected option's lot size by searching its exact expiry, strike and side. Entry is simulated at ask, exit at bid. No instrument-master CSV lookup is used in paper mode.
 
 Paper risk behavior: 15% initial premium stop; +35% target; trailing stop activates at +8% from entry and ratchets to 8% below the highest observed option bid; at most three entries per IST date; ten-minute cooldown after an exit; and configured daily realized-loss cap. The daily cap is a secondary guard, not a guaranteed maximum loss: quote gaps, feed delays and fees can exceed the nominal stop. Entries require the configured maximum bid/ask spread (default 500 bps, measured against midpoint), as well as the configured ask-price band. Entry/exit charge estimates use the documented margin/charges API response. If charges are unavailable, entry is skipped; the open-position exit path records an exit even when an exit-charge estimate fails and flags the omitted charge in the ledger. Broker-reported funds remain separate from paper P&L. The JSONL ledger is append-only, records the simulated fills and state, and restores the open position and trade limits after restart. Malformed ledgers and overnight open positions fail closed. For an open position, a direct market-depth request is used if the option chain errors or omits the held option; at session close the same fallback is attempted before leaving an unresolved position in the ledger for manual review.
 

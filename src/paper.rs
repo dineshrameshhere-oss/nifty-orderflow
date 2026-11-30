@@ -2,7 +2,7 @@ use crate::{
     backtest::{self, BacktestResult},
     broker::{Broker, IndmoneyClient},
     config::Config,
-    data::{self, Bar, InstrumentRecord},
+    data::{self, Bar},
     orderflow::{self, Side},
 };
 use anyhow::{bail, Context, Result};
@@ -230,7 +230,6 @@ struct OptionLeg {
     strike: f64,
     bid: f64,
     ask: f64,
-    lot_size: u32,
 }
 
 pub fn run_live(client: &IndmoneyClient, config: &Config, ledger_path: &Path) -> Result<()> {
@@ -253,9 +252,9 @@ pub fn run_live(client: &IndmoneyClient, config: &Config, ledger_path: &Path) ->
     let today = ist_date(now);
     let future_response = client.nifty_future_contracts()?;
     let future = data::front_nifty_future(&future_response, today)?;
-    let instruments = data::instrument_master(&client.instrument_master("fno")?)?;
+    let expiry_response = client.nifty_option_expiries()?;
     let future_expiry = normalize_expiry(&future.expiry)?;
-    let expiry = normalize_expiry(&data::front_nifty_option_expiry(&instruments, today)?)?;
+    let expiry = data::front_nifty_option_expiry(&expiry_response, today)?;
     let lot_size = future.lot_size;
     let future_code = format!("NFO_{}", future.security_id);
     println!("Paper session ready: broker option-buy funds ₹{option_buy_funds:.2}; future {} (expiry {}); option expiry {}; futures lot {}. No orders will be sent.", future.trading_symbol, future_expiry, expiry, lot_size);
@@ -279,9 +278,7 @@ pub fn run_live(client: &IndmoneyClient, config: &Config, ledger_path: &Path) ->
                 let chain_bid = client
                     .option_chain(&expiry, 20)
                     .ok()
-                    .and_then(|chain| {
-                        chain_leg_by_id(&chain, &position.security_id, &instruments, &expiry)
-                    })
+                    .and_then(|chain| chain_leg_by_id(&chain, &position.security_id))
                     .map(|leg| leg.bid);
                 let bid = chain_bid.or_else(|| {
                     client
@@ -413,8 +410,7 @@ pub fn run_live(client: &IndmoneyClient, config: &Config, ledger_path: &Path) ->
         let underlying = optional_number(&chain, "underlying_ltp").unwrap_or(price);
 
         if let Some(position) = ledger.open.clone() {
-            if let Some(leg) = chain_leg_by_id(&chain, &position.security_id, &instruments, &expiry)
-            {
+            if let Some(leg) = chain_leg_by_id(&chain, &position.security_id) {
                 refresh_open_position_from_bid(
                     client,
                     ledger_path,
@@ -451,64 +447,72 @@ pub fn run_live(client: &IndmoneyClient, config: &Config, ledger_path: &Path) ->
                     config.risk.daily_loss_limit,
                 )
             {
-                if let Some(leg) = choose_eligible_leg(
-                    &chain,
-                    &instruments,
-                    &expiry,
-                    underlying,
-                    evaluation.side,
-                    config,
-                ) {
-                    let quantity = leg.lot_size;
-                    let estimated_cost = leg.ask * f64::from(quantity);
-                    if estimated_cost <= option_buy_funds {
-                        let entry_fee = match client.option_order_charges(
-                            &leg.security_id,
-                            quantity,
-                            leg.ask,
-                            "BUY",
-                        ) {
-                            Ok(fee) => Some(fee),
-                            Err(error) => {
-                                log_feed_error(
-                                    ledger_path,
-                                    &mut ledger,
-                                    format!("paper entry fee estimate failed: {error}"),
-                                    timestamp,
-                                )?;
-                                None
-                            }
-                        };
-                        if let Some(entry_fee) =
-                            entry_fee.filter(|fee| estimated_cost + *fee <= option_buy_funds)
-                        {
-                            let position = PaperPosition {
-                                entry_ts: timestamp,
-                                expiry: expiry.clone(),
-                                security_id: leg.security_id.clone(),
-                                trading_symbol: leg.trading_symbol.clone(),
-                                side: leg.side.clone(),
-                                strike: leg.strike,
-                                lot_size: quantity,
-                                entry_ask: leg.ask,
-                                entry_fee,
-                                high_water: leg.ask,
-                                stop_price: leg.ask * (1.0 - INITIAL_STOP),
-                                target_price: leg.ask * (1.0 + TAKE_PROFIT),
-                            };
-                            ledger.append(
+                if let Some(leg) = choose_eligible_leg(&chain, underlying, evaluation.side, config)
+                {
+                    let quantity = match client
+                        .nifty_option_contract(&expiry, leg.strike, &leg.side)
+                        .and_then(|response| data::option_lot_size(&response, &leg.security_id))
+                    {
+                        Ok(quantity) => Some(quantity),
+                        Err(error) => {
+                            log_feed_error(
                                 ledger_path,
-                                LedgerEvent::Entry {
-                                    timestamp,
-                                    position: position.clone(),
-                                },
+                                &mut ledger,
+                                format!("paper option contract lookup failed: {error}"),
+                                timestamp,
                             )?;
-                            println!("\nPAPER ENTRY {} {} x{} ask ₹{:.2} SL ₹{:.2} target ₹{:.2}; signal {:?} score {}/4; absorption {}; features: price-delta proxy, depth imbalance proxy, session POC proxy, OI when supplied.",
-                            position.trading_symbol, position.side, quantity, position.entry_ask,
-                            position.stop_price, position.target_price, evaluation.side, evaluation.score,
-                            if evaluation.absorption_available { "checked" } else { "unavailable (no aggressor-side volume in live quote feed)" });
-                        } else {
-                            if entry_fee.is_some() {
+                            None
+                        }
+                    };
+                    if let Some(quantity) = quantity {
+                        let estimated_cost = leg.ask * f64::from(quantity);
+                        if estimated_cost <= option_buy_funds {
+                            let entry_fee = match client.option_order_charges(
+                                &leg.security_id,
+                                quantity,
+                                leg.ask,
+                                "BUY",
+                            ) {
+                                Ok(fee) => Some(fee),
+                                Err(error) => {
+                                    log_feed_error(
+                                        ledger_path,
+                                        &mut ledger,
+                                        format!("paper entry fee estimate failed: {error}"),
+                                        timestamp,
+                                    )?;
+                                    None
+                                }
+                            };
+                            if let Some(entry_fee) =
+                                entry_fee.filter(|fee| estimated_cost + *fee <= option_buy_funds)
+                            {
+                                let position = PaperPosition {
+                                    entry_ts: timestamp,
+                                    expiry: expiry.clone(),
+                                    security_id: leg.security_id.clone(),
+                                    trading_symbol: leg.trading_symbol.clone(),
+                                    side: leg.side.clone(),
+                                    strike: leg.strike,
+                                    lot_size: quantity,
+                                    entry_ask: leg.ask,
+                                    entry_fee,
+                                    high_water: leg.ask,
+                                    stop_price: leg.ask * (1.0 - INITIAL_STOP),
+                                    target_price: leg.ask * (1.0 + TAKE_PROFIT),
+                                };
+                                ledger.append(
+                                    ledger_path,
+                                    LedgerEvent::Entry {
+                                        timestamp,
+                                        position: position.clone(),
+                                    },
+                                )?;
+                                println!("\nPAPER ENTRY {} {} x{} ask ₹{:.2} SL ₹{:.2} target ₹{:.2}; signal {:?} score {}/4; absorption {}; features: price-delta proxy, depth imbalance proxy, session POC proxy, OI when supplied.",
+                                position.trading_symbol, position.side, quantity, position.entry_ask,
+                                position.stop_price, position.target_price, evaluation.side, evaluation.score,
+                                if evaluation.absorption_available { "checked" } else { "unavailable (no aggressor-side volume in live quote feed)" });
+                            } else if entry_fee.is_some() {
                                 println!("Eligible option exceeds available option-buy funds after estimated charges; entry skipped.");
                             }
                         }
@@ -640,10 +644,6 @@ fn parse_quantity(value: Option<&Value>) -> Option<f64> {
         .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
-fn positive_u32(value: &str) -> Option<u32> {
-    value.trim().parse::<u32>().ok().filter(|v| *v > 0)
-}
-
 fn active_stop(position: &PaperPosition, high_water: f64) -> (f64, bool) {
     let active = high_water >= position.entry_ask * (1.0 + TRAIL_ACTIVATION);
     let stop = if active {
@@ -688,15 +688,11 @@ fn exit_reason(
 fn normalize_expiry(value: &str) -> Result<String> {
     let date = NaiveDate::parse_from_str(value, "%Y-%m-%d")
         .or_else(|_| NaiveDate::parse_from_str(value, "%d-%b-%Y"))
-        .context("NIFTY contract master has an unsupported expiry date")?;
+        .context("INDstocks returned an unsupported derivative expiry date")?;
     Ok(date.format("%Y-%m-%d").to_string())
 }
 
-fn parse_option_chain(
-    value: &Value,
-    instruments: &[InstrumentRecord],
-    _expiry: &str,
-) -> Vec<OptionLeg> {
+fn parse_option_chain(value: &Value) -> Vec<OptionLeg> {
     let Some(strikes) = value.pointer("/data/strikes").and_then(Value::as_object) else {
         return Vec::new();
     };
@@ -707,13 +703,12 @@ fn parse_option_chain(
         };
         for (key, side) in [("ce", "CE"), ("pe", "PE")] {
             let Some(leg) = legs.get(key) else { continue };
-            let Some(security_id) = leg.get("security_id").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(instrument) = instruments.iter().find(|row| {
-                row.security_id == security_id
-                    && normalize_expiry(&row.expiry_date).ok().as_deref() == Some(_expiry)
-            }) else {
+            let (Some(security_id), Some(trading_symbol)) = (
+                leg.get("security_id").and_then(Value::as_str),
+                leg.get("trading_symbol")
+                    .and_then(Value::as_str)
+                    .filter(|symbol| !symbol.is_empty()),
+            ) else {
                 continue;
             };
             let (Some(bid), Some(ask)) = (
@@ -727,16 +722,11 @@ fn parse_option_chain(
             }
             result.push(OptionLeg {
                 security_id: security_id.to_string(),
-                trading_symbol: leg
-                    .get("trading_symbol")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&instrument.trading_symbol)
-                    .to_string(),
+                trading_symbol: trading_symbol.to_string(),
                 side: side.to_string(),
                 strike,
                 bid,
                 ask,
-                lot_size: positive_u32(&instrument.lot_units).unwrap_or(0),
             });
         }
     }
@@ -745,8 +735,6 @@ fn parse_option_chain(
 
 fn choose_eligible_leg(
     chain: &Value,
-    instruments: &[InstrumentRecord],
-    expiry: &str,
     underlying: f64,
     side: Side,
     config: &Config,
@@ -756,12 +744,11 @@ fn choose_eligible_leg(
         Side::Bearish => "PE",
         Side::Neutral => return None,
     };
-    parse_option_chain(chain, instruments, expiry)
+    parse_option_chain(chain)
         .into_iter()
         .filter(|leg| {
             leg.side == needed
                 && (config.min_option_premium..=config.max_option_premium).contains(&leg.ask)
-                && leg.lot_size > 0
                 && leg.bid > 0.0
                 && spread_bps(leg.bid, leg.ask)
                     .is_some_and(|spread| spread <= config.max_option_spread_bps)
@@ -862,13 +849,8 @@ fn refresh_open_position_from_bid(
     }
 }
 
-fn chain_leg_by_id(
-    chain: &Value,
-    id: &str,
-    instruments: &[InstrumentRecord],
-    expiry: &str,
-) -> Option<OptionLeg> {
-    parse_option_chain(chain, instruments, expiry)
+fn chain_leg_by_id(chain: &Value, id: &str) -> Option<OptionLeg> {
+    parse_option_chain(chain)
         .into_iter()
         .find(|leg| leg.security_id == id)
 }
@@ -981,19 +963,6 @@ mod tests {
         }
     }
 
-    fn option_record(id: &str, strike: &str, side: &str, lot: &str) -> InstrumentRecord {
-        InstrumentRecord {
-            security_id: id.into(),
-            instrument_name: "OPTIDX".into(),
-            trading_symbol: format!("NIFTY-{strike}-{side}"),
-            lot_units: lot.into(),
-            expiry_date: "2026-12-01".into(),
-            strike_price: strike.into(),
-            option_type: side.into(),
-            symbol_name: "NIFTY".into(),
-        }
-    }
-
     #[test]
     fn uses_broker_reported_option_buy_funds_and_rejects_missing_value() {
         assert_eq!(
@@ -1015,72 +984,32 @@ mod tests {
 
     #[test]
     fn option_selection_includes_both_premium_bounds_and_prefers_nearest_atm() {
-        let instruments = vec![
-            option_record("1", "26050", "CE", "65"),
-            option_record("2", "26100", "CE", "65"),
-            option_record("3", "26150", "CE", "65"),
-        ];
         let chain = serde_json::json!({"data":{"strikes":{
             "26050":{"ce":{"security_id":"1","trading_symbol":"NIFTY-26050-CE","last_price":79.0,"top_bid_price":78.0,"top_ask_price":80.0}},
             "26100":{"ce":{"security_id":"2","trading_symbol":"NIFTY-26100-CE","last_price":90.0,"top_bid_price":98.0,"top_ask_price":100.0}},
             "26150":{"ce":{"security_id":"3","trading_symbol":"NIFTY-26150-CE","last_price":100.0,"top_bid_price":100.0,"top_ask_price":101.0}}
         }}});
-        let chosen = choose_eligible_leg(
-            &chain,
-            &instruments,
-            "2026-12-01",
-            26100.0,
-            Side::Bullish,
-            &Config::default(),
-        )
-        .unwrap();
+        let chosen =
+            choose_eligible_leg(&chain, 26100.0, Side::Bullish, &Config::default()).unwrap();
         assert_eq!(chosen.security_id, "2");
         assert_eq!(chosen.ask, 100.0);
-        assert_eq!(chosen.lot_size, 65);
-        assert!(choose_eligible_leg(
-            &chain,
-            &instruments,
-            "2026-12-01",
-            26100.0,
-            Side::Bearish,
-            &Config::default(),
-        )
-        .is_none());
+        assert!(choose_eligible_leg(&chain, 26100.0, Side::Bearish, &Config::default(),).is_none());
     }
 
     #[test]
     fn live_option_selection_rejects_spreads_above_configured_limit() {
-        let instruments = vec![
-            option_record("wide", "26100", "CE", "65"),
-            option_record("tight", "26150", "CE", "65"),
-        ];
         let chain = serde_json::json!({"data":{"strikes":{
-            "26100":{"ce":{"security_id":"wide","top_bid_price":89.0,"top_ask_price":100.0}},
-            "26150":{"ce":{"security_id":"tight","top_bid_price":98.0,"top_ask_price":100.0}}
+            "26100":{"ce":{"security_id":"wide","trading_symbol":"NIFTY-WIDE-CE","top_bid_price":89.0,"top_ask_price":100.0}},
+            "26150":{"ce":{"security_id":"tight","trading_symbol":"NIFTY-TIGHT-CE","top_bid_price":98.0,"top_ask_price":100.0}}
         }}});
-        let chosen = choose_eligible_leg(
-            &chain,
-            &instruments,
-            "2026-12-01",
-            26100.0,
-            Side::Bullish,
-            &Config::default(),
-        )
-        .unwrap();
+        let chosen =
+            choose_eligible_leg(&chain, 26100.0, Side::Bullish, &Config::default()).unwrap();
         assert_eq!(chosen.security_id, "tight");
         let tight_config = Config {
             max_option_spread_bps: 200.0,
             ..Config::default()
         };
-        assert!(choose_eligible_leg(
-            &chain,
-            &instruments,
-            "2026-12-01",
-            26100.0,
-            Side::Bullish,
-            &tight_config,
-        )
-        .is_none());
+        assert!(choose_eligible_leg(&chain, 26100.0, Side::Bullish, &tight_config,).is_none());
         assert_eq!(spread_bps(78.0, 82.0), Some(500.0));
     }
 
